@@ -1,0 +1,38 @@
+{
+  "name": "omnipipe",
+  "version": "0.1.1",
+  "description": "Minimalist AI agent router and multiplexer for local CLI agents, Ollama models, and cloud APIs, with native desktop studio.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "opipe": "bin/opipe.js",
+    "omnipipe": "bin/opipe.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "native/",
+    "desktop-src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "sync-desktop": "node scripts/sync-desktop.js"
+  },
+  "keywords": [
+    "ai",
+    "cli",
+    "agent",
+    "router",
+    "ollama",
+    "claude",
+    "gemini",
+    "openai",
+    "codex",
+    "opencode"
+  ],
+  "dependencies": {}
+}

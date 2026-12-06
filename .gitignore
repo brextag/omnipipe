@@ -1,0 +1,31 @@
+# Rust build outputs
+target/
+**/target/
+
+# Compiled desktop binaries & npm tarballs
+npm/native/*.exe
+npm/native/omnipipe-desktop
+*.tgz
+
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# IDE & OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local secrets & config
+.env
+.env.*
+
+# Separate nested git repo & local showcase
+website/
+website-ui-showcase/
