@@ -14,6 +14,13 @@ import {
   setDefaultBackend,
 } from "../lib/detector.js";
 import { activateLicense, isPro } from "../lib/license.js";
+import {
+  fetchAccountStatus,
+  getSavedAccount,
+  loginWithBrowser,
+  logoutAccount,
+  runAccountAction,
+} from "../lib/account.js";
 import { RunnerError, executeBackend, resolveAutoBackend } from "../lib/runners.js";
 import { launchDesktopApp } from "../lib/app-launcher.js";
 import {
@@ -45,6 +52,10 @@ function printHelp() {
    ${c.text("model")} [name] ${c.dim("[-b backend]")}     List models or switch active model
    ${c.text("run")} <prompt> ${c.dim("[-t id] [-m model] [-a]")} Run prompt on target, default, or auto backend
    ${c.text("pipe")} <prompt> ${c.dim("-c b1,b2,...")}    Pipe output sequentially across backends
+   ${c.text("account")} ${c.dim("[action]")}              Open or manage your OmniPipe account & tier
+   ${c.text("login")}                         Sign in to your saved OmniPipe cloud account
+   ${c.text("whoami")}                        Show signed-in account and plan status
+   ${c.text("logout")}                        Sign out and revoke this terminal session
    ${c.text("activate")} <license_key>        Activate OmniPipe Pro (or OPIPE-DEV-PRO)
 
  ${c.mutedBold("Options:")}
@@ -313,6 +324,73 @@ async function main() {
     }
     const ok = await runPipeChain(String(chain), positional.join(" "));
     if (!ok) process.exit(1);
+    return;
+  }
+
+  if (sub === "account") {
+    const { positional, flags } = parseFlags(rest);
+    if (flags.help) {
+      console.log(
+        "Usage: opipe account [status|open|login|logout|refresh|clear-license]\n\n" +
+          "View account & plan status, open the web dashboard, or clear a local license override."
+      );
+      return;
+    }
+    await runAccountAction(positional[0] || "status");
+    return;
+  }
+
+  if (sub === "login") {
+    const { flags } = parseFlags(rest);
+    if (flags.help) {
+      console.log("Usage: opipe login\n\nSign in to your saved OmniPipe cloud account via browser.");
+      return;
+    }
+    const acc = await loginWithBrowser();
+    console.log(
+      `${c.green("✓ Signed in as")} ${c.bright(acc.email || "user")} ${c.dim(`(${acc.is_pro ? "Pro" : "Free"})`)}\n`
+    );
+    return;
+  }
+
+  if (sub === "whoami") {
+    const { flags } = parseFlags(rest);
+    if (flags.help) {
+      console.log("Usage: opipe whoami\n\nShow signed-in account email and plan status.");
+      return;
+    }
+    const saved = getSavedAccount();
+    if (!saved) {
+      console.log(`${c.muted("Not signed in.")} Run ${c.bright("opipe login")} to sign in.\n`);
+      return;
+    }
+    try {
+      const res = await fetchAccountStatus();
+      if (!res.authenticated) {
+        console.log(`${c.muted("Session expired or revoked.")} Run ${c.bright("opipe login")} again.\n`);
+        return;
+      }
+      const plan = res.account.is_pro ? "Pro" : "Free";
+      console.log(`${c.green("●")} ${c.bright(res.account.email || "Signed-in user")} ${c.dim(`· ${plan}`)}`);
+    } catch (err) {
+      const plan = saved.is_pro ? "Pro" : "Free";
+      console.log(`${c.muted("●")} ${c.bright(saved.email || "Signed-in user")} ${c.dim(`· ${plan} (cached; ${err?.message || err})`)}`);
+    }
+    return;
+  }
+
+  if (sub === "logout") {
+    const { flags } = parseFlags(rest);
+    if (flags.help) {
+      console.log("Usage: opipe logout\n\nSign out and revoke this terminal session.");
+      return;
+    }
+    const res = await logoutAccount();
+    if (res.wasSignedIn) {
+      console.log(`${c.muted("✓ Signed out")} ${c.dim(res.email ? `(${res.email})` : "")}\n`);
+    } else {
+      console.log(c.muted("Already signed out.\n"));
+    }
     return;
   }
 

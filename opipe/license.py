@@ -14,8 +14,11 @@ DEV_PRO_KEY = "OPIPE-DEV-PRO"
 
 
 def is_pro() -> bool:
-    """Return True if OmniPipe Pro is activated in the local configuration."""
+    """Return True if OmniPipe Pro is activated via cloud account or local license key."""
     config = load_config()
+    acc = config.get("account")
+    if isinstance(acc, dict) and acc.get("token") and acc.get("is_pro") is True:
+        return True
     license_info = config.get("license", {})
     if not isinstance(license_info, dict):
         return False
@@ -25,18 +28,21 @@ def is_pro() -> bool:
 
 
 def get_license_status() -> dict[str, Any]:
-    """Return full license metadata dictionary."""
+    """Return full license and account metadata dictionary."""
     config = load_config()
+    acc = config.get("account")
+    has_acc = isinstance(acc, dict) and bool(acc.get("token"))
     license_info = config.get("license", {})
     if not isinstance(license_info, dict):
         license_info = {}
-    active = bool(license_info.get("active") and license_info.get("key"))
+    active = bool((has_acc and acc.get("is_pro")) or (license_info.get("active") and license_info.get("key")))
     return {
         "tier": "Pro" if active else "Free",
         "active": active,
         "key": license_info.get("key"),
         "instance_name": license_info.get("instance_name"),
-        "mode": license_info.get("mode", "free"),
+        "mode": f"account:{acc.get('subscription_status', 'free')}" if has_acc else license_info.get("mode", "free"),
+        "email": acc.get("email") if has_acc else None,
     }
 
 
@@ -95,3 +101,14 @@ def activate_license(key: str, instance_name: str | None = None) -> tuple[bool, 
         return False, f"Network error while contacting licensing server: {exc}"
     except Exception as exc:
         return False, f"Unexpected error during license activation: {exc}"
+
+
+def clear_license() -> tuple[bool, str | None]:
+    """Remove any locally stored Pro license key override from config.json."""
+    config = load_config()
+    license_info = config.get("license")
+    prev_key = license_info.get("key") if isinstance(license_info, dict) else None
+    if "license" in config:
+        config.pop("license", None)
+        save_config(config)
+    return bool(prev_key), prev_key

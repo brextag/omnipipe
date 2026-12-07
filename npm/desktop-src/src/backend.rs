@@ -17,6 +17,35 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub const DEV_PRO_KEY: &str = "OPIPE-DEV-PRO";
+pub const ACCOUNT_API_BASE: &str = "https://omnipipe.vercel.app";
+
+pub fn api_base() -> String {
+    env::var("OMNIPIPE_API_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ACCOUNT_API_BASE.to_string())
+}
+
+pub fn account_dashboard_url() -> String {
+    format!("{}/account.html", api_base())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AccountInfo {
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub subscription_status: Option<String>,
+    #[serde(default)]
+    pub is_pro: bool,
+    #[serde(default)]
+    pub synced_at: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LicenseInfo {
@@ -52,6 +81,8 @@ pub struct OmniConfig {
     pub custom_clis: HashMap<String, CustomCliSpec>,
     #[serde(default)]
     pub license: LicenseInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +122,11 @@ pub fn save_config(cfg: &OmniConfig) -> Result<(), String> {
 }
 
 pub fn is_pro(cfg: &OmniConfig) -> bool {
+    if let Some(acc) = &cfg.account {
+        if !acc.token.trim().is_empty() && acc.is_pro {
+            return true;
+        }
+    }
     cfg.license.active && cfg.license.key.as_deref().map(|k| !k.is_empty()).unwrap_or(false)
 }
 
@@ -824,6 +860,183 @@ pub fn activate_license_key(cfg: &mut OmniConfig, key: &str) -> Result<String, S
         }
         Err(e) => Err(format!("License activation failed: {e}")),
     }
+}
+
+pub fn deactivate_license_key(cfg: &mut OmniConfig) -> Result<String, String> {
+    cfg.license = LicenseInfo::default();
+    save_config(cfg)?;
+    Ok("✓ Local license override removed.".to_string())
+}
+
+pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let spawn_res = Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+
+    #[cfg(target_os = "macos")]
+    let spawn_res = Command::new("open").arg(url).spawn();
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let spawn_res = Command::new("xdg-open").arg(url).spawn();
+
+    spawn_res
+        .map(|_| ())
+        .map_err(|e| format!("Could not open browser: {e}"))
+}
+
+pub fn start_browser_login() -> Result<(String, String), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(10))
+        .build();
+    let url = format!("{}/api/cli/start", api_base());
+    match agent.post(&url).call() {
+        Ok(resp) => {
+            let data: Value = resp.into_json().map_err(|e| e.to_string())?;
+            let code = data
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let login_url = data
+                .get("loginUrl")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if code.is_empty() || login_url.is_empty() {
+                return Err("Login server returned an incomplete response.".to_string());
+            }
+            Ok((code, login_url))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(format!("Could not start login (HTTP {code}): {}", extract_err(&body)))
+        }
+        Err(e) => Err(format!("Network error starting login: {e}")),
+    }
+}
+
+pub enum LoginPollResult {
+    Pending,
+    Approved(AccountInfo),
+    Expired,
+}
+
+pub fn poll_browser_login(code: &str) -> Result<LoginPollResult, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(10))
+        .build();
+    let url = format!("{}/api/cli/poll?code={}", api_base(), code.trim());
+    match agent.get(&url).call() {
+        Ok(resp) => {
+            let data: Value = resp.into_json().map_err(|e| e.to_string())?;
+            let status = data.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if status == "expired" {
+                return Ok(LoginPollResult::Expired);
+            }
+            if status == "approved" {
+                let token = data
+                    .get("token")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if token.is_empty() {
+                    return Ok(LoginPollResult::Pending);
+                }
+                let user = data.get("user");
+                return Ok(LoginPollResult::Approved(AccountInfo {
+                    token,
+                    user_id: user
+                        .and_then(|u| u.get("id"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    email: user
+                        .and_then(|u| u.get("email"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    subscription_status: Some(
+                        data.get("subscriptionStatus")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("free")
+                            .to_string(),
+                    ),
+                    is_pro: data.get("isPro").and_then(|v| v.as_bool()).unwrap_or(false),
+                    synced_at: None,
+                }));
+            }
+            Ok(LoginPollResult::Pending)
+        }
+        Err(ureq::Error::Status(404 | 410, _)) => Ok(LoginPollResult::Expired),
+        Err(ureq::Error::Status(status, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(format!("Polling failed (HTTP {status}): {}", extract_err(&body)))
+        }
+        Err(e) => Err(format!("Network error while waiting for approval: {e}")),
+    }
+}
+
+pub fn fetch_account_status(token: &str) -> Result<Option<AccountInfo>, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(10))
+        .build();
+    let url = format!("{}/api/me", api_base());
+    match agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {}", token.trim()))
+        .call()
+    {
+        Ok(resp) => {
+            let data: Value = resp.into_json().map_err(|e| e.to_string())?;
+            if data.get("authenticated").and_then(|v| v.as_bool()) != Some(true) {
+                return Ok(None);
+            }
+            let user = data.get("user");
+            Ok(Some(AccountInfo {
+                token: token.trim().to_string(),
+                user_id: user
+                    .and_then(|u| u.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                email: user
+                    .and_then(|u| u.get("email"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                subscription_status: Some(
+                    data.get("subscriptionStatus")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("free")
+                        .to_string(),
+                ),
+                is_pro: data.get("isPro").and_then(|v| v.as_bool()).unwrap_or(false),
+                synced_at: None,
+            }))
+        }
+        Err(ureq::Error::Status(401, _)) => Ok(None),
+        Err(ureq::Error::Status(status, resp)) => {
+            let body = resp.into_string().unwrap_or_default();
+            Err(format!("Failed to refresh account (HTTP {status}): {}", extract_err(&body)))
+        }
+        Err(e) => Err(format!("Network error refreshing account: {e}")),
+    }
+}
+
+pub fn revoke_account_token(token: &str) {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(6))
+        .timeout_read(Duration::from_secs(6))
+        .build();
+    let url = format!("{}/api/cli/revoke", api_base());
+    let _ = agent
+        .post(&url)
+        .set("Authorization", &format!("Bearer {}", token.trim()))
+        .call();
 }
 
 fn extract_err(body: &str) -> String {

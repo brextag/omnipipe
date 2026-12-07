@@ -34,6 +34,13 @@ from opipe.detector import (
     set_backend_model,
     set_default_backend,
 )
+from opipe.account import (
+    fetch_account_status,
+    get_saved_account,
+    login_with_browser,
+    logout_account,
+    run_account_action,
+)
 from opipe.license import activate_license, get_license_status, is_pro
 from opipe.runners import RunnerError, execute_backend
 
@@ -49,6 +56,10 @@ SLASH_COMMANDS = [
     "/auth",
     "/pipe",
     "/auto",
+    "/account",
+    "/login",
+    "/whoami",
+    "/logout",
     "/activate",
     "/clear",
     "/exit",
@@ -226,6 +237,12 @@ class OmniPipeCompleter(Completer):
                     if prov.startswith(current_arg.lower()):
                         yield Completion(prov, start_position=-len(rest))
 
+        elif cmd == "/account":
+            if " " not in rest:
+                for act in ("status", "open", "login", "logout", "refresh", "clear-license"):
+                    if act.startswith(current_arg.lower()):
+                        yield Completion(act, start_position=-len(rest))
+
 
 def _print_models_table(backend_id: str) -> None:
     """Display a clean minimalist table of available models for the given backend."""
@@ -280,6 +297,10 @@ def _print_help_table() -> None:
     table.add_row("/auth <provider> <key>", "Save API key for gemini, openai, anthropic, or groq")
     table.add_row("/pipe <A,B> <prompt>", "Pipe output across backends (e.g. /pipe cli:agy,cli:claude Review this)")
     table.add_row("/auto", "Toggle Pro smart routing on/off")
+    table.add_row("/account [action]", "Manage OmniPipe account (status, open, login, logout, clear-license)")
+    table.add_row("/login", "Sign in to your OmniPipe cloud account via browser")
+    table.add_row("/whoami", "Show signed-in account and plan status")
+    table.add_row("/logout", "Sign out of this terminal session")
     table.add_row("/activate <key>", "Activate OmniPipe Pro license (or OPIPE-DEV-PRO)")
     table.add_row("/clear", "Clear screen")
     table.add_row("/exit", "Quit OmniPipe")
@@ -461,6 +482,50 @@ def run_interactive_shell() -> None:
                 auto_mode = not auto_mode
                 state_str = "enabled" if auto_mode else "disabled"
                 console.print(f"[#a1a1aa]✓ auto-routing {state_str}[/#a1a1aa]\n")
+                continue
+
+            elif cmd == "/account":
+                act = parts[1].strip() if len(parts) > 1 else "status"
+                try:
+                    run_account_action(act, console)
+                except Exception as exc:
+                    console.print(f"[#ef4444]✕ {exc}[/#ef4444]\n")
+                continue
+
+            elif cmd == "/login":
+                def _on_start(code: str, url: str, opened: bool) -> None:
+                    console.print(f"[#a1a1aa]Verification code:[/#a1a1aa] [bold #f4f4f5]{code}[/bold #f4f4f5]")
+                    console.print(f"[dim]{'Opened' if opened else 'Open'}:[/dim] {url}")
+                    console.print("[dim]Waiting for browser approval...[/dim]")
+
+                try:
+                    acc = login_with_browser(print_fn=_on_start)
+                    plan = "Pro" if acc.get("is_pro") else "Free"
+                    console.print(f"[#22c55e]✓ Signed in as[/#22c55e] [bold #f4f4f5]{acc.get('email') or 'user'}[/bold #f4f4f5] [dim]({plan})[/dim]\n")
+                except Exception as exc:
+                    console.print(f"[#ef4444]✕ {exc}[/#ef4444]\n")
+                continue
+
+            elif cmd == "/whoami":
+                saved = get_saved_account()
+                if not saved:
+                    console.print("[#a1a1aa]Not signed in.[/#a1a1aa] Run /login\n")
+                    continue
+                try:
+                    res = fetch_account_status()
+                    if not res.get("authenticated"):
+                        console.print("[#a1a1aa]Session expired or revoked.[/#a1a1aa] Run /login\n")
+                    else:
+                        acc = res["account"]
+                        plan = "Pro" if acc.get("is_pro") else "Free"
+                        console.print(f"[#22c55e]●[/#22c55e] [bold #f4f4f5]{acc.get('email') or 'user'}[/bold #f4f4f5] [dim]· {plan}[/dim]\n")
+                except Exception as exc:
+                    console.print(f"[#a1a1aa]● {saved.get('email') or 'user'} (cached; {exc})[/#a1a1aa]\n")
+                continue
+
+            elif cmd == "/logout":
+                was_signed_in, _ = logout_account()
+                console.print("[#a1a1aa]✓ Signed out.[/#a1a1aa]\n" if was_signed_in else "[#a1a1aa]Already signed out.[/#a1a1aa]\n")
                 continue
 
             elif cmd == "/activate":

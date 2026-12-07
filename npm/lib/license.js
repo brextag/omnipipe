@@ -6,6 +6,10 @@ export const DEV_PRO_KEY = "OPIPE-DEV-PRO";
 
 export function isPro() {
   const config = loadConfig();
+  const acc = config.account;
+  if (acc && typeof acc === "object" && acc.token && acc.is_pro === true) {
+    return true;
+  }
   const licenseInfo = config.license;
   if (!licenseInfo || typeof licenseInfo !== "object") return false;
   return licenseInfo.active === true && Boolean(licenseInfo.key);
@@ -13,14 +17,16 @@ export function isPro() {
 
 export function getLicenseStatus() {
   const config = loadConfig();
+  const acc = config.account && typeof config.account === "object" && config.account.token ? config.account : null;
   const licenseInfo = config.license && typeof config.license === "object" ? config.license : {};
-  const active = Boolean(licenseInfo.active && licenseInfo.key);
+  const active = Boolean(acc?.is_pro || (licenseInfo.active && licenseInfo.key));
   return {
     tier: active ? "Pro" : "Free",
     active,
     key: licenseInfo.key || null,
     instance_name: licenseInfo.instance_name || null,
-    mode: licenseInfo.mode || "free",
+    mode: acc ? `account:${acc.subscription_status || "free"}` : licenseInfo.mode || "free",
+    email: acc?.email || null,
   };
 }
 
@@ -90,4 +96,14 @@ export async function activateLicense(key, instanceName = null) {
     }
     return [false, `Network error while contacting licensing server: ${err?.message || err}`];
   }
+}
+
+export function clearLicense() {
+  const config = loadConfig();
+  const prevKey = config.license?.key || null;
+  if (config.license) {
+    delete config.license;
+    saveConfig(config);
+  }
+  return { cleared: Boolean(prevKey), key: prevKey };
 }

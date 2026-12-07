@@ -15,6 +15,13 @@ import {
   setDefaultBackend,
 } from "./detector.js";
 import { activateLicense, getLicenseStatus, isPro } from "./license.js";
+import {
+  fetchAccountStatus,
+  getSavedAccount,
+  loginWithBrowser,
+  logoutAccount,
+  runAccountAction,
+} from "./account.js";
 import { RunnerError, executeBackend, resolveAutoBackend } from "./runners.js";
 import { launchDesktopApp } from "./app-launcher.js";
 import { c, getTerminalWidth, renderMinimalHeader, renderTable } from "./ui.js";
@@ -29,6 +36,10 @@ export const SLASH_COMMANDS = [
   "/auth",
   "/pipe",
   "/auto",
+  "/account",
+  "/login",
+  "/whoami",
+  "/logout",
   "/activate",
   "/clear",
   "/exit",
@@ -173,6 +184,10 @@ export function printHelpTable() {
     ["/auth <provider> <key>", "Save API key for gemini, openai, anthropic, or groq"],
     ["/pipe <A,B> <prompt>", "Pipe output across backends (e.g. /pipe cli:agy,cli:claude Review this)"],
     ["/auto", "Toggle Pro smart routing on/off"],
+    ["/account [action]", "Manage OmniPipe account (status, open, login, logout, clear-license)"],
+    ["/login", "Sign in to your OmniPipe cloud account via browser"],
+    ["/whoami", "Show signed-in account and plan status"],
+    ["/logout", "Sign out of this terminal session"],
     ["/activate <key>", "Activate OmniPipe Pro license (or OPIPE-DEV-PRO)"],
     ["/clear", "Clear screen"],
     ["/exit", "Quit OmniPipe"],
@@ -307,6 +322,12 @@ export async function runInteractiveShell() {
       if (cmd === "/auth") {
         const providers = Object.keys(CLOUD_PROVIDERS_SPEC);
         const hits = providers.filter((p) => !arg || p.startsWith(arg));
+        return [hits, rest];
+      }
+
+      if (cmd === "/account") {
+        const actions = ["status", "open", "login", "logout", "refresh", "clear-license"];
+        const hits = actions.filter((a) => !arg || a.startsWith(arg));
         return [hits, rest];
       }
 
@@ -492,6 +513,56 @@ export async function runInteractiveShell() {
         }
         autoMode = !autoMode;
         console.log(c.muted(`✓ auto-routing ${autoMode ? "enabled" : "disabled"}\n`));
+        continue;
+      }
+
+      if (cmd === "/account") {
+        try {
+          await runAccountAction(args[0] || "status");
+        } catch (err) {
+          console.log(c.red(`✕ ${err?.message || err}\n`));
+        }
+        continue;
+      }
+
+      if (cmd === "/login") {
+        try {
+          const acc = await loginWithBrowser();
+          console.log(
+            `${c.green("✓ Signed in as")} ${c.bright(acc.email || "user")} ${c.dim(`(${acc.is_pro ? "Pro" : "Free"})`)}\n`
+          );
+        } catch (err) {
+          console.log(c.red(`✕ ${err?.message || err}\n`));
+        }
+        continue;
+      }
+
+      if (cmd === "/whoami") {
+        const saved = getSavedAccount();
+        if (!saved) {
+          console.log(`${c.muted("Not signed in.")} Run ${c.bright("/login")}\n`);
+          continue;
+        }
+        try {
+          const res = await fetchAccountStatus();
+          if (!res.authenticated) {
+            console.log(`${c.muted("Session expired or revoked.")} Run ${c.bright("/login")}\n`);
+          } else {
+            console.log(
+              `${c.green("●")} ${c.bright(res.account.email || "user")} ${c.dim(`· ${res.account.is_pro ? "Pro" : "Free"}`)}\n`
+            );
+          }
+        } catch (err) {
+          console.log(
+            `${c.muted("●")} ${c.bright(saved.email || "user")} ${c.dim(`· cached (${err?.message || err})`)}\n`
+          );
+        }
+        continue;
+      }
+
+      if (cmd === "/logout") {
+        const res = await logoutAccount();
+        console.log(res.wasSignedIn ? c.muted("✓ Signed out.\n") : c.muted("Already signed out.\n"));
         continue;
       }
 

@@ -23,6 +23,13 @@ from opipe.detector import (
     set_backend_model,
     set_default_backend,
 )
+from opipe.account import (
+    fetch_account_status,
+    get_saved_account,
+    login_with_browser,
+    logout_account,
+    run_account_action,
+)
 from opipe.license import activate_license, get_license_status, is_pro
 from opipe.runners import RunnerError, execute_backend
 
@@ -474,6 +481,84 @@ def pipe_cmd(
     except RunnerError as exc:
         console.print(f"\n[#ef4444]✕ Pipeline halted at '{backend_id}': {exc}[/#ef4444]")
         raise typer.Exit(code=1)
+
+
+@app.command("account")
+def account_cmd(
+    action: str = typer.Argument(
+        "status",
+        help="Action: status, open, login, logout, refresh, or clear-license.",
+    ),
+) -> None:
+    """View or manage your OmniPipe cloud account, web dashboard, and local license override."""
+    try:
+        ok = run_account_action(action, console)
+        if not ok:
+            raise typer.Exit(code=1)
+    except KeyboardInterrupt:
+        console.print("[dim]Cancelled.[/dim]")
+        raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        console.print(f"[#ef4444]✕ {exc}[/#ef4444]")
+        raise typer.Exit(code=1)
+
+
+@app.command("login")
+def login_cmd() -> None:
+    """Sign in to your saved OmniPipe cloud account via browser."""
+
+    def _on_start(code: str, login_url: str, opened: bool) -> None:
+        console.print(f"\n[#a1a1aa]One-time verification code:[/#a1a1aa] [bold #f4f4f5]{code}[/bold #f4f4f5]")
+        if opened:
+            console.print(f"[dim]Opened browser to:[/dim] {login_url}")
+        else:
+            console.print(f"[dim]Open this URL in your browser:[/dim] {login_url}")
+        console.print("[dim]Waiting for approval in browser (Ctrl+C to cancel)...[/dim]\n")
+
+    try:
+        acc = login_with_browser(print_fn=_on_start)
+        plan = "Pro" if acc.get("is_pro") else "Free"
+        console.print(f"[#22c55e]✓ Signed in as[/#22c55e] [bold #f4f4f5]{acc.get('email') or 'user'}[/bold #f4f4f5] [dim]({plan})[/dim]")
+    except KeyboardInterrupt:
+        console.print("[dim]Cancelled.[/dim]")
+        raise typer.Exit(code=1)
+    except Exception as exc:
+        console.print(f"[#ef4444]✕ {exc}[/#ef4444]")
+        raise typer.Exit(code=1)
+
+
+@app.command("whoami")
+def whoami_cmd() -> None:
+    """Show the currently signed-in OmniPipe account and plan."""
+    saved = get_saved_account()
+    if not saved:
+        console.print("[#a1a1aa]Not signed in.[/#a1a1aa] Run [bold #f4f4f5]opipe login[/bold #f4f4f5] to sign in.")
+        return
+
+    try:
+        res = fetch_account_status()
+        if not res.get("authenticated"):
+            console.print("[#a1a1aa]Session expired or revoked.[/#a1a1aa] Run [bold #f4f4f5]opipe login[/bold #f4f4f5] again.")
+            return
+        acc = res["account"]
+        plan = "Pro" if acc.get("is_pro") else "Free"
+        console.print(f"[#22c55e]●[/#22c55e] [bold #f4f4f5]{acc.get('email') or 'Signed-in user'}[/bold #f4f4f5] [dim]· {plan}[/dim]")
+    except Exception as exc:
+        plan = "Pro" if saved.get("is_pro") else "Free"
+        console.print(f"[#a1a1aa]●[/#a1a1aa] [bold #f4f4f5]{saved.get('email') or 'Signed-in user'}[/bold #f4f4f5] [dim]· {plan} (cached; {exc})[/dim]")
+
+
+@app.command("logout")
+def logout_cmd() -> None:
+    """Sign out and revoke this terminal session."""
+    was_signed_in, email = logout_account()
+    if was_signed_in:
+        note = f" ({email})" if email else ""
+        console.print(f"[#a1a1aa]✓ Signed out{note}[/#a1a1aa]")
+    else:
+        console.print("[#a1a1aa]Already signed out.[/#a1a1aa]")
 
 
 @app.command("activate")

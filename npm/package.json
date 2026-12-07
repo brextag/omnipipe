@@ -1,7 +1,15 @@
 {
   "name": "omnipipe",
-  "version": "0.1.1",
+  "version": "0.1.4",
   "description": "Minimalist AI agent router and multiplexer for local CLI agents, Ollama models, and cloud APIs, with native desktop studio.",
+  "homepage": "https://omnipipe.vercel.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brextag/omnipipe.git"
+  },
+  "bugs": {
+    "url": "https://github.com/brextag/omnipipe/issues"
+  },
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -15,7 +23,9 @@
     "bin/",
     "lib/",
     "native/",
-    "desktop-src/",
+    "desktop-src/Cargo.toml",
+    "desktop-src/Cargo.lock",
+    "desktop-src/src/",
     "README.md",
     "LICENSE"
   ],

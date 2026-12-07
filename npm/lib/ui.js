@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 
-export const VERSION = "0.1.1";
+export const VERSION = "0.1.4";
 
 const ANSI_RE = /\x1b\[[0-9;]*m/g;
 

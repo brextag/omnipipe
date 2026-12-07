@@ -3,9 +3,11 @@
 mod backend;
 
 use backend::{
-    activate_license_key, config_path, execute_backend_streaming, find_binary, get_api_key, is_pro,
-    list_models_for_backend, load_config, mask_key, save_config, scan_all_backends, BackendItem,
-    CustomCliSpec, OmniConfig,
+    account_dashboard_url, activate_license_key, config_path, deactivate_license_key,
+    execute_backend_streaming, fetch_account_status, find_binary, get_api_key, is_pro,
+    list_models_for_backend, load_config, mask_key, open_url_in_browser, poll_browser_login,
+    revoke_account_token, save_config, scan_all_backends, start_browser_login, AccountInfo,
+    BackendItem, CustomCliSpec, LoginPollResult, OmniConfig,
 };
 use eframe::egui::{
     self, Align, Color32, FontFamily, FontId, Frame, Key, Layout, Margin, RichText, Rounding,
@@ -20,6 +22,7 @@ enum ActiveTab {
     Grid,
     Pipe,
     Keys,
+    Account,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -53,6 +56,16 @@ enum AppEvent {
         result: Result<String, String>,
     },
     ScanFinished(Vec<BackendItem>),
+    AccountLoginStarted {
+        code: String,
+        login_url: String,
+    },
+    AccountLoginCompleted(Result<AccountInfo, String>),
+    AccountStatusRefreshed {
+        result: Result<Option<AccountInfo>, String>,
+        silent: bool,
+    },
+    AccountSignedOut(String),
 }
 
 struct OmniPipeApp {
@@ -77,6 +90,10 @@ struct OmniPipeApp {
     custom_cli_name: String,
     custom_cli_flag: String,
     status_msg: Option<String>,
+    // Cloud Account Manager
+    account_busy: bool,
+    pending_login_code: Option<String>,
+    pending_login_url: Option<String>,
 }
 
 impl OmniPipeApp {
@@ -107,9 +124,21 @@ impl OmniPipeApp {
             custom_cli_name: String::new(),
             custom_cli_flag: "-p".to_string(),
             status_msg: None,
+            account_busy: false,
+            pending_login_code: None,
+            pending_login_url: None,
         };
 
         app.init_real_detected_nodes();
+        if app
+            .config
+            .account
+            .as_ref()
+            .map(|a| !a.token.trim().is_empty())
+            .unwrap_or(false)
+        {
+            app.refresh_account(true);
+        }
         app
     }
 
@@ -619,6 +648,107 @@ impl OmniPipeApp {
             let _ = tx.send(AppEvent::ScanFinished(items));
         });
     }
+
+    fn start_account_login(&mut self) {
+        if self.account_busy {
+            return;
+        }
+        self.account_busy = true;
+        self.pending_login_code = None;
+        self.pending_login_url = None;
+        self.status_msg = Some("Starting browser sign-in...".into());
+        let tx = self.tx.clone();
+
+        thread::spawn(move || {
+            let (code, login_url) = match start_browser_login() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    let _ = tx.send(AppEvent::AccountLoginCompleted(Err(e)));
+                    return;
+                }
+            };
+
+            let _ = open_url_in_browser(&login_url);
+            let _ = tx.send(AppEvent::AccountLoginStarted {
+                code: code.clone(),
+                login_url,
+            });
+
+            for _ in 0..150 {
+                thread::sleep(Duration::from_secs(2));
+                match poll_browser_login(&code) {
+                    Ok(LoginPollResult::Pending) => continue,
+                    Ok(LoginPollResult::Approved(acc)) => {
+                        let _ = tx.send(AppEvent::AccountLoginCompleted(Ok(acc)));
+                        return;
+                    }
+                    Ok(LoginPollResult::Expired) => {
+                        let _ = tx.send(AppEvent::AccountLoginCompleted(Err(
+                            "Login code expired before approval. Please try again.".to_string(),
+                        )));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::AccountLoginCompleted(Err(e)));
+                        return;
+                    }
+                }
+            }
+
+            let _ = tx.send(AppEvent::AccountLoginCompleted(Err(
+                "Login timed out after 5 minutes.".to_string(),
+            )));
+        });
+    }
+
+    fn refresh_account(&mut self, silent: bool) {
+        let token = match self.config.account.as_ref().map(|a| a.token.trim().to_string()) {
+            Some(t) if !t.is_empty() => t,
+            _ => {
+                if !silent {
+                    self.status_msg = Some("Not signed in.".into());
+                }
+                return;
+            }
+        };
+
+        if !silent {
+            self.account_busy = true;
+            self.status_msg = Some("Refreshing account status...".into());
+        }
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = fetch_account_status(&token);
+            let _ = tx.send(AppEvent::AccountStatusRefreshed { result, silent });
+        });
+    }
+
+    fn sign_out_account(&mut self) {
+        let prev = self.config.account.take();
+        let _ = save_config(&self.config);
+        self.pending_login_code = None;
+        self.pending_login_url = None;
+
+        if let Some(acc) = prev {
+            let token = acc.token;
+            let email = acc.email;
+            let tx = self.tx.clone();
+            self.account_busy = true;
+            self.status_msg = Some("Signing out...".into());
+            thread::spawn(move || {
+                if !token.trim().is_empty() {
+                    revoke_account_token(&token);
+                }
+                let msg = match email {
+                    Some(e) if !e.is_empty() => format!("✓ Signed out ({e})."),
+                    _ => "✓ Signed out.".to_string(),
+                };
+                let _ = tx.send(AppEvent::AccountSignedOut(msg));
+            });
+        } else {
+            self.status_msg = Some("Already signed out.".into());
+        }
+    }
 }
 
 impl eframe::App for OmniPipeApp {
@@ -664,10 +794,67 @@ impl eframe::App for OmniPipeApp {
                     self.backends = items;
                     self.status_msg = Some("Synced with ~/.omnipipe/config.json".into());
                 }
+                AppEvent::AccountLoginStarted { code, login_url } => {
+                    self.pending_login_code = Some(code.clone());
+                    self.pending_login_url = Some(login_url);
+                    self.status_msg = Some(format!(
+                        "Waiting for browser approval (code: {code})..."
+                    ));
+                }
+                AppEvent::AccountLoginCompleted(res) => {
+                    self.account_busy = false;
+                    self.pending_login_code = None;
+                    self.pending_login_url = None;
+                    match res {
+                        Ok(acc) => {
+                            let label = acc.email.clone().unwrap_or_else(|| "user".into());
+                            let plan = if acc.is_pro { "Pro" } else { "Free" };
+                            self.config.account = Some(acc);
+                            let _ = save_config(&self.config);
+                            self.status_msg = Some(format!("✓ Signed in as {label} ({plan})"));
+                        }
+                        Err(e) => {
+                            self.status_msg = Some(format!("✕ {e}"));
+                        }
+                    }
+                }
+                AppEvent::AccountStatusRefreshed { result, silent } => {
+                    if !silent {
+                        self.account_busy = false;
+                    }
+                    match result {
+                        Ok(Some(acc)) => {
+                            let label = acc.email.clone().unwrap_or_else(|| "user".into());
+                            let plan = if acc.is_pro { "Pro" } else { "Free" };
+                            self.config.account = Some(acc);
+                            let _ = save_config(&self.config);
+                            if !silent {
+                                self.status_msg =
+                                    Some(format!("✓ Synced account: {label} ({plan})"));
+                            }
+                        }
+                        Ok(None) => {
+                            self.config.account = None;
+                            let _ = save_config(&self.config);
+                            self.status_msg = Some(
+                                "Session expired or revoked. Please sign in again.".into(),
+                            );
+                        }
+                        Err(e) => {
+                            if !silent {
+                                self.status_msg = Some(format!("✕ {e}"));
+                            }
+                        }
+                    }
+                }
+                AppEvent::AccountSignedOut(msg) => {
+                    self.account_busy = false;
+                    self.status_msg = Some(msg);
+                }
             }
         }
 
-        let mut any_running = self.pipe_running;
+        let mut any_running = self.pipe_running || self.account_busy;
         for n in &mut self.nodes {
             if n.state == AgentState::Running {
                 any_running = true;
@@ -720,8 +907,9 @@ impl eframe::App for OmniPipeApp {
                     // Clean Navigation Tabs
                     for (tab_val, label) in [
                         (ActiveTab::Grid, "Workspace Grid"),
-                        (ActiveTab::Pipe, "Pipe Chain (A -> B)"),
-                        (ActiveTab::Keys, "API Keys & License"),
+                        (ActiveTab::Pipe, "Pipe Chain"),
+                        (ActiveTab::Keys, "API Keys"),
+                        (ActiveTab::Account, "Account"),
                     ] {
                         let selected = self.tab == tab_val;
                         let btn = egui::Button::new(
@@ -857,74 +1045,76 @@ impl eframe::App for OmniPipeApp {
                 });
             });
 
-        // 2. BOTTOM SHARED PROMPT DOCK
-        egui::TopBottomPanel::bottom("bottom_prompt_dock")
-            .frame(
-                Frame::none()
-                    .fill(Color32::from_rgb(14, 14, 17))
-                    .inner_margin(Margin::symmetric(16.0, 12.0))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 28, 34))),
-            )
-            .show(ctx, |ui| {
-                let border_col = if running_count > 0 {
-                    Color32::from_rgb(74, 222, 128).gamma_multiply(0.5 + 0.5 * pulse)
-                } else {
-                    Color32::from_rgb(52, 52, 62)
-                };
+        // 2. BOTTOM SHARED PROMPT DOCK (shown on workspace tabs)
+        if self.tab == ActiveTab::Grid || self.tab == ActiveTab::Pipe {
+            egui::TopBottomPanel::bottom("bottom_prompt_dock")
+                .frame(
+                    Frame::none()
+                        .fill(Color32::from_rgb(14, 14, 17))
+                        .inner_margin(Margin::symmetric(16.0, 12.0))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 28, 34))),
+                )
+                .show(ctx, |ui| {
+                    let border_col = if running_count > 0 {
+                        Color32::from_rgb(74, 222, 128).gamma_multiply(0.5 + 0.5 * pulse)
+                    } else {
+                        Color32::from_rgb(52, 52, 62)
+                    };
 
-                Frame::none()
-                    .fill(Color32::from_rgb(20, 20, 24))
-                    .stroke(Stroke::new(1.0_f32, border_col))
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::symmetric(12.0, 9.0))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("❯")
-                                    .font(FontId::new(14.0, FontFamily::Monospace))
-                                    .color(Color32::from_rgb(161, 161, 170)),
-                            );
+                    Frame::none()
+                        .fill(Color32::from_rgb(20, 20, 24))
+                        .stroke(Stroke::new(1.0_f32, border_col))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(12.0, 9.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("❯")
+                                        .font(FontId::new(14.0, FontFamily::Monospace))
+                                        .color(Color32::from_rgb(161, 161, 170)),
+                                );
 
-                            let btn_w = 165.0;
-                            let input_w = (ui.available_width() - btn_w - 16.0).max(120.0);
+                                let btn_w = 165.0;
+                                let input_w = (ui.available_width() - btn_w - 16.0).max(120.0);
 
-                            let resp = ui.add_sized(
-                                [input_w, 24.0],
-                                TextEdit::singleline(&mut self.shared_prompt)
-                                    .hint_text("Broadcast prompt to all panes (or type /model, /use, /auth, /scan, /clear)...")
-                                    .font(FontId::new(13.0, FontFamily::Monospace))
-                                    .frame(false),
-                            );
+                                let resp = ui.add_sized(
+                                    [input_w, 24.0],
+                                    TextEdit::singleline(&mut self.shared_prompt)
+                                        .hint_text("Broadcast prompt to all panes (or type /model, /use, /auth, /scan, /clear)...")
+                                        .font(FontId::new(13.0, FontFamily::Monospace))
+                                        .frame(false),
+                                );
 
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                            let can_run = !self.shared_prompt.trim().is_empty();
+                                let enter =
+                                    resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                let can_run = !self.shared_prompt.trim().is_empty();
 
-                            let btn_label = if self.tab == ActiveTab::Pipe {
-                                format!("Run {}-Stage Pipe ↵", self.pipe_chain.len())
-                            } else {
-                                format!("Send to {} Panes ↵", self.nodes.len())
-                            };
+                                let btn_label = if self.tab == ActiveTab::Pipe {
+                                    format!("Run {}-Stage Pipe ↵", self.pipe_chain.len())
+                                } else {
+                                    format!("Send to {} Panes ↵", self.nodes.len())
+                                };
 
-                            if ui
-                                .add_enabled(
-                                    can_run,
-                                    egui::Button::new(
-                                        RichText::new(btn_label)
-                                            .font(FontId::new(12.0, FontFamily::Monospace))
-                                            .strong(),
+                                if ui
+                                    .add_enabled(
+                                        can_run,
+                                        egui::Button::new(
+                                            RichText::new(btn_label)
+                                                .font(FontId::new(12.0, FontFamily::Monospace))
+                                                .strong(),
+                                        )
+                                        .min_size(Vec2::new(btn_w, 26.0)),
                                     )
-                                    .min_size(Vec2::new(btn_w, 26.0)),
-                                )
-                                .clicked()
-                                || (enter && can_run)
-                            {
-                                self.broadcast_shared_prompt();
-                                resp.request_focus();
-                            }
+                                    .clicked()
+                                    || (enter && can_run)
+                                {
+                                    self.broadcast_shared_prompt();
+                                    resp.request_focus();
+                                }
+                            });
                         });
-                    });
-            });
+                });
+        }
 
         // 3. RIGHT OVERVIEW SIDEBAR
         if self.show_right_panel && self.tab == ActiveTab::Grid {
@@ -1025,6 +1215,7 @@ impl eframe::App for OmniPipeApp {
                 ActiveTab::Grid => self.render_grid_view(ui, pulse),
                 ActiveTab::Pipe => self.render_pipe_view(ui),
                 ActiveTab::Keys => self.render_keys_view(ui),
+                ActiveTab::Account => self.render_account_view(ui),
             });
     }
 }
@@ -1401,110 +1592,340 @@ impl OmniPipeApp {
     }
 
     fn render_keys_view(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Cloud API Keys & Pro License")
-                .font(FontId::new(15.0, FontFamily::Proportional))
-                .strong()
-                .color(Color32::from_rgb(244, 244, 245)),
-        );
-        ui.label(
-            RichText::new(format!("Config file: {}", config_path().display()))
-                .font(FontId::new(11.5, FontFamily::Monospace))
-                .color(Color32::from_rgb(113, 113, 122)),
-        );
-        ui.add_space(12.0);
+        ScrollArea::vertical().id_salt("keys_scroll").show(ui, |ui| {
+            ui.label(
+                RichText::new("Cloud API Keys")
+                    .font(FontId::new(15.0, FontFamily::Proportional))
+                    .strong()
+                    .color(Color32::from_rgb(244, 244, 245)),
+            );
+            ui.label(
+                RichText::new(format!("Config file: {}", config_path().display()))
+                    .font(FontId::new(11.5, FontFamily::Monospace))
+                    .color(Color32::from_rgb(113, 113, 122)),
+            );
+            self.render_status_banner(ui);
+            ui.add_space(10.0);
 
-        let providers = [
-            ("gemini", "Google Gemini (api:gemini)"),
-            ("openai", "OpenAI (api:openai)"),
-            ("anthropic", "Anthropic Claude (api:anthropic)"),
-            ("groq", "Groq Cloud (api:groq)"),
-        ];
+            let providers = [
+                ("gemini", "Google Gemini (api:gemini)"),
+                ("openai", "OpenAI (api:openai)"),
+                ("anthropic", "Anthropic Claude (api:anthropic)"),
+                ("groq", "Groq Cloud (api:groq)"),
+            ];
 
-        for (idx, (prov, title)) in providers.iter().enumerate() {
-            let current_masked = match get_api_key(&self.config, prov) {
-                Some((k, src)) => format!("{} ({})", mask_key(&k), src),
-                None => "Not configured".to_string(),
+            for (idx, (prov, title)) in providers.iter().enumerate() {
+                let current_masked = match get_api_key(&self.config, prov) {
+                    Some((k, src)) => format!("{} ({})", mask_key(&k), src),
+                    None => "Not configured".to_string(),
+                };
+
+                Frame::none()
+                    .fill(Color32::from_rgb(18, 18, 22))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 36, 44)))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(*title).strong());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(current_masked)
+                                        .monospace()
+                                        .color(Color32::from_rgb(161, 161, 170)),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 80.0).max(120.0);
+                            ui.add_sized(
+                                [w, 22.0],
+                                TextEdit::singleline(&mut self.key_inputs[idx])
+                                    .hint_text(format!("Paste {prov} API key..."))
+                                    .password(true)
+                                    .font(FontId::new(12.0, FontFamily::Monospace)),
+                            );
+                            if ui.button("Save").clicked() && !self.key_inputs[idx].trim().is_empty() {
+                                let val = self.key_inputs[idx].trim().to_string();
+                                self.config.api_keys.insert((*prov).to_string(), val);
+                                let _ = save_config(&self.config);
+                                self.key_inputs[idx].clear();
+                                self.backends = scan_all_backends(&self.config);
+                                self.status_msg = Some(format!("✓ Saved API key for {prov}."));
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn render_status_banner(&self, ui: &mut egui::Ui) {
+        if let Some(msg) = &self.status_msg {
+            let color = if msg.starts_with('✓') {
+                Color32::from_rgb(74, 222, 128)
+            } else if msg.starts_with('✕') {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                Color32::from_rgb(180, 180, 190)
             };
+            ui.add_space(6.0);
+            Frame::none()
+                .fill(Color32::from_rgb(20, 20, 25))
+                .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.45)))
+                .rounding(Rounding::same(6.0))
+                .inner_margin(Margin::symmetric(10.0, 6.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(msg)
+                            .font(FontId::new(12.0, FontFamily::Monospace))
+                            .color(color),
+                    );
+                });
+        }
+    }
+
+    fn render_account_view(&mut self, ui: &mut egui::Ui) {
+        ScrollArea::vertical().id_salt("account_scroll").show(ui, |ui| {
+            ui.label(
+                RichText::new("OmniPipe Account Manager")
+                    .font(FontId::new(15.0, FontFamily::Proportional))
+                    .strong()
+                    .color(Color32::from_rgb(244, 244, 245)),
+            );
+            ui.label(
+                RichText::new(format!("Synced with ~/.omnipipe/config.json ({})", config_path().display()))
+                    .font(FontId::new(11.5, FontFamily::Monospace))
+                    .color(Color32::from_rgb(113, 113, 122)),
+            );
+            self.render_status_banner(ui);
+            ui.add_space(10.0);
+
+            // 1. CLOUD ACCOUNT CARD
+            let acc_opt = self
+                .config
+                .account
+                .as_ref()
+                .filter(|a| !a.token.trim().is_empty())
+                .cloned();
+            let effective_pro = is_pro(&self.config);
 
             Frame::none()
                 .fill(Color32::from_rgb(18, 18, 22))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 36, 44)))
-                .rounding(Rounding::same(6.0))
-                .inner_margin(Margin::symmetric(12.0, 8.0))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::same(14.0))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(*title).strong());
+                        ui.label(RichText::new("Cloud Session").size(13.5).strong());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(current_masked)
-                                    .monospace()
-                                    .color(Color32::from_rgb(161, 161, 170)),
-                            );
+                            let (badge_text, badge_col) = match &acc_opt {
+                                Some(acc) if acc.is_pro => {
+                                    ("● PRO ACCOUNT", Color32::from_rgb(74, 222, 128))
+                                }
+                                Some(_) => ("● FREE ACCOUNT", Color32::from_rgb(180, 180, 190)),
+                                None => ("○ SIGNED OUT", Color32::from_rgb(113, 113, 122)),
+                            };
+                            ui.label(RichText::new(badge_text).monospace().color(badge_col));
                         });
                     });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 80.0).max(120.0);
-                        ui.add_sized(
-                            [w, 22.0],
-                            TextEdit::singleline(&mut self.key_inputs[idx])
-                                .hint_text(format!("Paste {prov} API key..."))
-                                .password(true)
-                                .font(FontId::new(12.0, FontFamily::Monospace)),
-                        );
-                        if ui.button("Save").clicked() && !self.key_inputs[idx].trim().is_empty() {
-                            let val = self.key_inputs[idx].trim().to_string();
-                            self.config.api_keys.insert((*prov).to_string(), val);
-                            let _ = save_config(&self.config);
-                            self.key_inputs[idx].clear();
-                            self.backends = scan_all_backends(&self.config);
-                        }
-                    });
-                });
-            ui.add_space(6.0);
-        }
 
-        ui.add_space(8.0);
-        Frame::none()
-            .fill(Color32::from_rgb(18, 18, 22))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 36, 44)))
-            .rounding(Rounding::same(6.0))
-            .inner_margin(Margin::symmetric(12.0, 8.0))
-            .show(ui, |ui| {
-                let active = is_pro(&self.config);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("OmniPipe Pro License").strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    if let Some(acc) = acc_opt {
                         ui.label(
-                            RichText::new(if active { "● PRO ACTIVE" } else { "○ FREE TIER" })
-                                .monospace()
-                                .color(if active {
-                                    Color32::from_rgb(74, 222, 128)
-                                } else {
-                                    Color32::from_rgb(161, 161, 170)
-                                }),
+                            RichText::new(
+                                acc.email
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("Signed-in user"),
+                            )
+                            .size(14.0)
+                            .strong()
+                            .color(Color32::from_rgb(244, 244, 245)),
                         );
-                    });
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let w = (ui.available_width() - 90.0).max(120.0);
-                    ui.add_sized(
-                        [w, 22.0],
-                        TextEdit::singleline(&mut self.license_input)
-                            .hint_text("Enter license key or OPIPE-DEV-PRO...")
-                            .font(FontId::new(12.0, FontFamily::Monospace)),
-                    );
-                    if ui.button("Activate").clicked() && !self.license_input.trim().is_empty() {
-                        let key = self.license_input.trim().to_string();
-                        if let Ok(msg) = activate_license_key(&mut self.config, &key) {
-                            self.status_msg = Some(msg);
-                            self.license_input.clear();
+                        ui.label(
+                            RichText::new(format!(
+                                "Subscription: {}  ·  Effective app tier: {}",
+                                acc.subscription_status.as_deref().unwrap_or("free"),
+                                if effective_pro { "Pro" } else { "Free" }
+                            ))
+                            .font(FontId::new(11.5, FontFamily::Monospace))
+                            .color(Color32::from_rgb(161, 161, 170)),
+                        );
+                        if let Some(uid) = &acc.user_id {
+                            if !uid.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("User ID: {uid}"))
+                                        .font(FontId::new(11.0, FontFamily::Monospace))
+                                        .color(Color32::from_rgb(113, 113, 122)),
+                                );
+                            }
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!self.account_busy, egui::Button::new("Refresh Status"))
+                                .clicked()
+                            {
+                                self.refresh_account(false);
+                            }
+                            if ui.button("Manage on Web ↗").clicked() {
+                                if let Err(e) = open_url_in_browser(&account_dashboard_url()) {
+                                    self.status_msg = Some(format!("✕ {e}"));
+                                }
+                            }
+                            if ui
+                                .add_enabled(!self.account_busy, egui::Button::new("Sign Out"))
+                                .clicked()
+                            {
+                                self.sign_out_account();
+                            }
+                            if self.account_busy {
+                                ui.spinner();
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new("Sign in with Google or Email to sync your OmniPipe account across CLI and Desktop.")
+                                .size(12.5)
+                                .color(Color32::from_rgb(161, 161, 170)),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.account_busy,
+                                    egui::Button::new(RichText::new("Sign in with Browser").strong()),
+                                )
+                                .clicked()
+                            {
+                                self.start_account_login();
+                            }
+                            if ui.button("Open Web Account ↗").clicked() {
+                                if let Err(e) = open_url_in_browser(&account_dashboard_url()) {
+                                    self.status_msg = Some(format!("✕ {e}"));
+                                }
+                            }
+                            if self.account_busy {
+                                ui.spinner();
+                            }
+                        });
+
+                        if self.account_busy {
+                            if let Some(code) = self.pending_login_code.clone() {
+                                ui.add_space(10.0);
+                                Frame::none()
+                                    .fill(Color32::from_rgb(14, 14, 18))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 56, 68)))
+                                    .rounding(Rounding::same(6.0))
+                                    .inner_margin(Margin::symmetric(10.0, 8.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("Verification code: {code}"))
+                                                    .font(FontId::new(12.5, FontFamily::Monospace))
+                                                    .strong()
+                                                    .color(Color32::from_rgb(244, 244, 245)),
+                                            );
+                                            if let Some(url) = self.pending_login_url.clone() {
+                                                if ui.small_button("Open Browser Again").clicked() {
+                                                    if let Err(e) = open_url_in_browser(&url) {
+                                                        self.status_msg = Some(format!("✕ {e}"));
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    });
+                            }
                         }
                     }
                 });
-            });
+
+            ui.add_space(10.0);
+
+            // 2. LOCAL LICENSE OVERRIDE CARD
+            Frame::none()
+                .fill(Color32::from_rgb(18, 18, 22))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(36, 36, 44)))
+                .rounding(Rounding::same(8.0))
+                .inner_margin(Margin::same(14.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let local_active = self.config.license.active
+                        && self
+                            .config
+                            .license
+                            .key
+                            .as_deref()
+                            .map(|k| !k.trim().is_empty())
+                            .unwrap_or(false);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Local License Override").size(13.5).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(if local_active {
+                                    "● LOCAL KEY ACTIVE"
+                                } else {
+                                    "○ NONE"
+                                })
+                                .monospace()
+                                .color(if local_active {
+                                    Color32::from_rgb(74, 222, 128)
+                                } else {
+                                    Color32::from_rgb(113, 113, 122)
+                                }),
+                            );
+                        });
+                    });
+
+                    if local_active {
+                        ui.add_space(6.0);
+                        let key_label = self.config.license.key.as_deref().unwrap_or("").to_string();
+                        let mode_label = self.config.license.mode.as_deref().unwrap_or("local").to_string();
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Active key: {key_label} ({mode_label})"))
+                                    .font(FontId::new(11.5, FontFamily::Monospace))
+                                    .color(Color32::from_rgb(161, 161, 170)),
+                            );
+                            if ui.button("Remove Local License").clicked() {
+                                match deactivate_license_key(&mut self.config) {
+                                    Ok(msg) => self.status_msg = Some(msg),
+                                    Err(e) => self.status_msg = Some(format!("✕ {e}")),
+                                }
+                            }
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let w = (ui.available_width() - 90.0).max(120.0);
+                        ui.add_sized(
+                            [w, 22.0],
+                            TextEdit::singleline(&mut self.license_input)
+                                .hint_text("Enter license key (optional override)...")
+                                .font(FontId::new(12.0, FontFamily::Monospace)),
+                        );
+                        if ui.button("Activate").clicked() && !self.license_input.trim().is_empty()
+                        {
+                            let key = self.license_input.trim().to_string();
+                            match activate_license_key(&mut self.config, &key) {
+                                Ok(msg) => {
+                                    self.status_msg = Some(format!("✓ {msg}"));
+                                    self.license_input.clear();
+                                }
+                                Err(e) => {
+                                    self.status_msg = Some(format!("✕ {e}"));
+                                }
+                            }
+                        }
+                    });
+                });
+        });
     }
 }
 

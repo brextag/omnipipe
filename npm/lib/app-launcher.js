@@ -98,7 +98,11 @@ export function buildDesktopBinary() {
   try {
     fs.rmSync(stagedSrc, { recursive: true, force: true });
     fs.mkdirSync(stagedSrc, { recursive: true });
-    fs.cpSync(srcDir, stagedSrc, { recursive: true, force: true });
+    fs.cpSync(srcDir, stagedSrc, {
+      recursive: true,
+      force: true,
+      filter: (p) => path.basename(p) !== "target",
+    });
     fs.mkdirSync(targetDir, { recursive: true });
   } catch (err) {
     console.log(c.red(`✕ Failed preparing build directory ${buildRoot}: ${err?.message || err}`));
@@ -107,6 +111,7 @@ export function buildDesktopBinary() {
 
   const stagedManifest = path.join(stagedSrc, "Cargo.toml");
   const res = spawnSync(cargoBin, ["build", "--release", "--manifest-path", stagedManifest], {
+    cwd: stagedSrc,
     stdio: "inherit",
     env: {
       ...process.env,

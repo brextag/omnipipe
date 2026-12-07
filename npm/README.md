@@ -1,5 +1,8 @@
 # OmniPipe (`opipe`)
 
+[![GitHub](https://img.shields.io/badge/github-brextag%2Fomnipipe-141413)](https://github.com/brextag/omnipipe)
+[![Website](https://img.shields.io/badge/web-omnipipe.vercel.app-141413)](https://omnipipe.vercel.app)
+
 **OmniPipe** is a unified AI agent router and multiplexer for **macOS** and **Windows** (plus Linux CLI). It scans your machine for installed local CLI agents (`agy`, `claude`, `fcc-claude`, `codex`, `opencode`, `ollama`, `craft-anything`), local Ollama models (`http://localhost:11434`), and configured Cloud API keys (`gemini`, `openai`, `anthropic`, `groq`), letting you execute prompts, switch models, or pipe outputs across any combination of backends.
 
 ## Requirements
@@ -49,7 +52,21 @@ opipe add-cli fcc-claude --flag -p
 # List or switch models for the active backend
 opipe model
 opipe model gemini-2.5-pro
+
+# Sign in / manage your saved OmniPipe cloud account
+opipe account
+opipe account open
+opipe login
+opipe whoami
+opipe logout
 ```
+
+## Cloud Account & Links
+
+- **Website & Account Dashboard**: [omnipipe.vercel.app](https://omnipipe.vercel.app) ([Account](https://omnipipe.vercel.app/account.html))
+- **Source & Issues**: [github.com/brextag/omnipipe](https://github.com/brextag/omnipipe)
+
+Sign in with Google or email at **[omnipipe.vercel.app/account.html](https://omnipipe.vercel.app/account.html)** and link any Windows or macOS terminal using `opipe login`.
 
 ## Configuration
 
